@@ -1,5 +1,4 @@
-
-// server.js — Node.js backend with AI classification
+// server.js — NaijaLaw AI Classifier Backend
 import express from "express";
 import cors from "cors";
 import OpenAI from "openai";
@@ -8,9 +7,17 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// ── Debug / health check route (open in browser to test) ─────────
+app.get("/", (req, res) => {
+  res.json({
+    status: "ok",
+    service: "naijalaw-backend",
+    hasOpenAIKey: !!process.env.OPENAI_API_KEY,
+    routes: ["POST /api/analyze"]
+  });
+});
 
-// ── Your verified offence list (same as frontend) ──────────────
+// ── Verified offence list (AI must choose from these only) ──────
 const OFFENCE_IDS = [
   "property_seizure",
   "rape",
@@ -26,12 +33,25 @@ const OFFENCE_IDS = [
 
 app.post("/api/analyze", async (req, res) => {
   try {
-    const { complaint, state } = req.body;
+    const { complaint, state } = req.body || {};
     if (!complaint || !state) {
-      return res.status(400).json({ error: "complaint and state are required" });
+      return res.status(400).json({
+        offence_id: "UNCLASSIFIED",
+        confidence: 0,
+        reason: "Missing complaint or state"
+      });
     }
 
-    // ── 1. Ask the AI to classify the complaint ───────────────
+    if (!process.env.OPENAI_API_KEY) {
+      return res.status(500).json({
+        offence_id: "UNCLASSIFIED",
+        confidence: 0,
+        reason: "OPENAI_API_KEY is not set on Render Environment"
+      });
+    }
+
+    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
     const systemPrompt = `
 You are a Nigerian legal classifier. Read the complaint and decide which offence from the list below best fits.
 
@@ -47,6 +67,10 @@ Rules:
 - Do NOT invent statutes or sections.
 - Do NOT cite case law.
 - Be conservative: if unsure, return UNCLASSIFIED.
+- Examples:
+  - "Environmental officers seized my machine" -> property_seizure
+  - "Landlord locked my door" -> unlawful_eviction
+  - "Police detained me 5 days" -> unlawful_detention
 `;
 
     const aiResponse = await openai.chat.completions.create({
@@ -63,12 +87,18 @@ Rules:
     try {
       classification = JSON.parse(aiResponse.choices[0].message.content);
     } catch {
-      classification = { offence_id: "UNCLASSIFIED", confidence: 0, reason: "AI returned invalid JSON" };
+      classification = {
+        offence_id: "UNCLASSIFIED",
+        confidence: 0,
+        reason: "AI returned invalid JSON"
+      };
     }
 
-    // ── 2. Validate AI output against your verified list ─────
-    if (classification.offence_id !== "UNCLASSIFIED" &&
-        !OFFENCE_IDS.includes(classification.offence_id)) {
+    // Validate AI output against verified list
+    if (
+      classification.offence_id !== "UNCLASSIFIED" &&
+      !OFFENCE_IDS.includes(classification.offence_id)
+    ) {
       classification = {
         offence_id: "UNCLASSIFIED",
         confidence: 0,
@@ -82,11 +112,12 @@ Rules:
     res.status(500).json({
       offence_id: "UNCLASSIFIED",
       confidence: 0,
-      reason: "AI service unavailable"
+      reason: "AI error: " + (err.message || "unknown")
     });
   }
 });
 
+// ── CRITICAL: Render requires process.env.PORT and 0.0.0.0 ──────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Backend running on port ${PORT}`);
