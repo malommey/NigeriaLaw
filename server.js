@@ -1,4 +1,4 @@
-// server.js — NaijaLaw AI Legal Analyzer (Google Gemini free tier)
+// server.js — NaijaLaw AI Legal Analyzer (Gemini auto-model fallback)
 import express from "express";
 import cors from "cors";
 import { GoogleGenerativeAI } from "@google/generative-ai";
@@ -12,9 +12,42 @@ app.get("/", (req, res) => {
     status: "ok",
     service: "naijalaw-backend",
     hasGeminiKey: !!process.env.GEMINI_API_KEY,
-    mode: "gemini-free"
+    mode: "gemini-auto-model"
   });
 });
+
+// List of current Gemini models — tried in order until one works
+const MODEL_CANDIDATES = [
+  "gemini-2.5-flash",
+  "gemini-flash-latest",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash-001",
+  "gemini-1.5-flash-002"
+];
+
+async function generateWithFallback(apiKey, prompt) {
+  const genAI = new GoogleGenerativeAI(apiKey);
+  let lastError = null;
+
+  for (const modelName of MODEL_CANDIDATES) {
+    try {
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
+      });
+      const result = await model.generateContent(prompt);
+      return { text: result.response.text(), modelUsed: modelName };
+    } catch (err) {
+      console.warn(`Model ${modelName} failed: ${err.message}`);
+      lastError = err;
+      // If it's a 404 (model not found), try next model. Otherwise rethrow auth/quota errors.
+      if (!err.message.includes("404") && !err.message.includes("not found")) {
+        throw err;
+      }
+    }
+  }
+  throw lastError || new Error("No Gemini model available");
+}
 
 app.post("/api/analyze", async (req, res) => {
   try {
@@ -25,12 +58,6 @@ app.post("/api/analyze", async (req, res) => {
     if (!process.env.GEMINI_API_KEY) {
       return res.status(500).json({ error: "GEMINI_API_KEY missing on Render" });
     }
-
-    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-    const model = genAI.getGenerativeModel({
-      model: "gemini-2.0-flash",
-      generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
-    });
 
     const evidenceText = Array.isArray(evidence) && evidence.length > 0
       ? evidence.map((e, i) => `${i + 1}. [${e.type}] ${e.desc}`).join("\n")
@@ -94,17 +121,17 @@ Evidence:
 ${evidenceText}
 `;
 
-    const result = await model.generateContent(prompt);
-    let text = result.response.text().trim();
-    text = text.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    const { text, modelUsed } = await generateWithFallback(process.env.GEMINI_API_KEY, prompt);
+    let cleaned = text.trim().replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
 
     let analysis;
     try {
-      analysis = JSON.parse(text);
+      analysis = JSON.parse(cleaned);
     } catch {
-      return res.status(500).json({ error: "Gemini returned invalid JSON" });
+      return res.status(500).json({ error: "Gemini returned invalid JSON: " + cleaned.substring(0, 200) });
     }
 
+    analysis._modelUsed = modelUsed;
     res.json(analysis);
   } catch (err) {
     console.error("Gemini error:", err);
