@@ -1,22 +1,22 @@
-// server.js — NaijaLaw AI Legal Analyzer (Gemini auto-model fallback)
+// server.js — NaijaLaw Encrypted Interactive Legal Chat
 import express from "express";
 import cors from "cors";
+import crypto from "crypto";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
 app.get("/", (req, res) => {
   res.json({
     status: "ok",
     service: "naijalaw-backend",
     hasGeminiKey: !!process.env.GEMINI_API_KEY,
-    mode: "gemini-auto-model"
+    mode: "encrypted-chat-v1"
   });
 });
 
-// List of current Gemini models — tried in order until one works
 const MODEL_CANDIDATES = [
   "gemini-2.5-flash",
   "gemini-flash-latest",
@@ -25,67 +25,93 @@ const MODEL_CANDIDATES = [
   "gemini-1.5-flash-002"
 ];
 
+// AES-256-GCM decrypt helper (format: ivHex:tagHex:cipherHex)
+function decryptPayload(payloadStr, keyStr) {
+  const [ivHex, tagHex, dataHex] = payloadStr.split(":");
+  if (!ivHex || !tagHex || !dataHex) throw new Error("Invalid encrypted payload");
+  const key = crypto.createHash("sha256").update(keyStr).digest();
+  const iv = Buffer.from(ivHex, "hex");
+  const tag = Buffer.from(tagHex, "hex");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+  let out = decipher.update(Buffer.from(dataHex, "hex"));
+  out = Buffer.concat([out, decipher.final()]);
+  return JSON.parse(out.toString("utf8"));
+}
+
+// AES-256-GCM encrypt helper
+function encryptPayload(obj, keyStr) {
+  const key = crypto.createHash("sha256").update(keyStr).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  let enc = cipher.update(JSON.stringify(obj), "utf8");
+  enc = Buffer.concat([enc, cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("hex")}:${tag.toString("hex")}:${enc.toString("hex")}`;
+}
+
 async function generateWithFallback(apiKey, prompt) {
   const genAI = new GoogleGenerativeAI(apiKey);
   let lastError = null;
-
   for (const modelName of MODEL_CANDIDATES) {
     try {
       const model = genAI.getGenerativeModel({
         model: modelName,
-        generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
+        generationConfig: { responseMimeType: "application/json", temperature: 0.25 }
       });
       const result = await model.generateContent(prompt);
       return { text: result.response.text(), modelUsed: modelName };
     } catch (err) {
       console.warn(`Model ${modelName} failed: ${err.message}`);
       lastError = err;
-      // If it's a 404 (model not found), try next model. Otherwise rethrow auth/quota errors.
-      if (!err.message.includes("404") && !err.message.includes("not found")) {
-        throw err;
-      }
+      if (!err.message.includes("404") && !err.message.includes("not found")) throw err;
     }
   }
   throw lastError || new Error("No Gemini model available");
 }
 
-app.post("/api/analyze", async (req, res) => {
+app.post("/api/chat", async (req, res) => {
   try {
-    const { complaint, state, evidence } = req.body || {};
-    if (!complaint || !state) {
-      return res.status(400).json({ error: "complaint and state are required" });
+    const { encryptedPayload, passphrase } = req.body || {};
+    if (!encryptedPayload || !passphrase) {
+      return res.status(400).json({ error: "encryptedPayload and passphrase required" });
     }
     if (!process.env.GEMINI_API_KEY) {
       return res.status(500).json({ error: "GEMINI_API_KEY missing on Render" });
     }
 
-    const evidenceText = Array.isArray(evidence) && evidence.length > 0
+    // Decrypt incoming conversation state
+    const state = decryptPayload(encryptedPayload, passphrase);
+    const { complaint, stateName, evidence = [], history = [], userMessage } = state;
+
+    const evidenceText = evidence.length > 0
       ? evidence.map((e, i) => `${i + 1}. [${e.type}] ${e.desc}`).join("\n")
       : "None provided";
 
+    const historyText = history.length > 0
+      ? history.map(m => `${m.role === "user" ? "Barrister" : "AI"}: ${m.content}`).join("\n")
+      : "No prior conversation.";
+
     const prompt = `
-You are a senior Nigerian barrister conducting a pre-trial case check. You are skeptical and adversarial: your job is to find weaknesses, missing evidence, and the objections the other side will raise BEFORE the barrister goes to court.
+You are a senior Nigerian barrister conducting an interactive pre-trial stress-test with a colleague.
+Analyze strictly under NIGERIAN STATUTE LAW (Constitution 1999, Evidence Act 2011, ACJA 2015, Criminal Code / Penal Code, Labour Act, VAPP Act, etc.).
+NEVER cite case law. Cite exact statute sections only.
 
-Analyze the complaint and evidence strictly under NIGERIAN STATUTE LAW:
-- Constitution of Nigeria 1999 (as amended)
-- Evidence Act 2011
-- ACJA 2015
-- Criminal Code Act (Southern states) / Penal Code (Northern states)
-- Labour Act, VAPP Act 2015, ICPC Act 2000, EFCC Act 2004, and other Nigerian statutes
+Case Context:
+- Jurisdiction/State: ${stateName}
+- Complaint: ${complaint}
+- Evidence:
+${evidenceText}
 
-STRICT RULES:
-1. NEVER cite or invent case law (no "v.", no NWLR, no SC). Statute sections ONLY.
-2. Cite exact Nigerian statute sections. If unsure of a number, describe the rule without inventing a number.
-3. Judge evidence by WHAT IT ACTUALLY SAYS:
-   - A witness who saw the event is an EYEWITNESS — direct evidence, NOT hearsay.
-   - A witness who only heard about it from someone else IS hearsay (Evidence Act s.38).
-   - A written witness statement still requires the witness to testify or adopt it in court.
-   - A photocopy or uncertified government document raises Evidence Act s.84/85 issues.
-4. Assess each element honestly: "supported", "weak", or "no_evidence".
-5. Be conservative with confidence.
+Prior Conversation:
+${historyText}
+
+New Message from Barrister:
+${userMessage || "Initial case check"}
 
 Return ONLY valid JSON:
 {
+  "reply": "<direct conversational response to the barrister, updating the case strategy>",
   "case_title": "<short legal issue title>",
   "confidence": 0-100,
   "classification_reason": "<one sentence>",
@@ -102,7 +128,7 @@ Return ONLY valid JSON:
   ],
   "objections": [
     {
-      "ground": "<e.g. Hearsay / Uncertified document>",
+      "ground": "<e.g. Hearsay / Unadopted statement>",
       "section": "<exact statutory ground>",
       "detail": "<why the other side will object to THIS evidence>"
     }
@@ -111,31 +137,23 @@ Return ONLY valid JSON:
   "counter_argument": "<how the opponent will defend and under what statute>",
   "issues_to_preserve": ["<what to note on the record for appeal>"]
 }
-
-State/Jurisdiction: ${state}
-
-Complaint:
-${complaint}
-
-Evidence:
-${evidenceText}
 `;
 
     const { text, modelUsed } = await generateWithFallback(process.env.GEMINI_API_KEY, prompt);
     let cleaned = text.trim().replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-
     let analysis;
     try {
       analysis = JSON.parse(cleaned);
     } catch {
-      return res.status(500).json({ error: "Gemini returned invalid JSON: " + cleaned.substring(0, 200) });
+      return res.status(500).json({ error: "AI returned invalid JSON: " + cleaned.substring(0, 200) });
     }
 
-    analysis._modelUsed = modelUsed;
-    res.json(analysis);
+    // Encrypt response back to the client
+    const encryptedResponse = encryptPayload({ ...analysis, _modelUsed: modelUsed }, passphrase);
+    res.json({ encryptedResponse });
   } catch (err) {
-    console.error("Gemini error:", err);
-    res.status(500).json({ error: "Gemini error: " + (err.message || "unknown") });
+    console.error("Chat error:", err);
+    res.status(500).json({ error: "Chat error: " + (err.message || "unknown") });
   }
 });
 
