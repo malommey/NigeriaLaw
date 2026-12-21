@@ -1,4 +1,4 @@
-// server.js — NaijaLaw Encrypted Interactive Legal Chat (PBKDF2 + AES-256-GCM)
+// server.js — NaijaLaw Encrypted Interactive Legal Chat
 import express from "express";
 import cors from "cors";
 import crypto from "crypto";
@@ -13,24 +13,25 @@ app.get("/", (req, res) => {
     status: "ok",
     service: "naijalaw-backend",
     hasGeminiKey: !!process.env.GEMINI_API_KEY,
-    mode: "encrypted-chat-v2-pbkdf2"
+    mode: "encrypted-chat-v3-final"
   });
 });
 
+// Ordered to try the most reliable free-tier models first
 const MODEL_CANDIDATES = [
   "gemini-2.0-flash",
   "gemini-2.0-flash-lite",
   "gemini-2.5-flash",
   "gemini-flash-latest",
-  "gemini-1.5-flash-002"
+  "gemini-1.5-flash"
 ];
 
-// ── Must match browser PBKDF2 exactly ─────────────────────────
+// ── Key derivation (must match browser PBKDF2 exactly) ─────────
 function deriveKey(passphrase) {
   return crypto.pbkdf2Sync(passphrase, "naijalaw-salt-v1", 100000, 32, "sha256");
 }
 
-// Format: ivHex:combinedHex  (combined = ciphertext || 16-byte GCM tag)
+// Format: ivHex:combinedHex (combined = ciphertext || 16-byte GCM tag)
 function decryptPayload(payloadStr, passphrase) {
   const [ivHex, combinedHex] = payloadStr.split(":");
   if (!ivHex || !combinedHex) throw new Error("Invalid encrypted payload");
@@ -62,24 +63,41 @@ function encryptPayload(obj, passphrase) {
   return `${iv.toString("hex")}:${combined.toString("hex")}`;
 }
 
+// ── Single fixed generateWithFallback (no duplicate) ───────────
 async function generateWithFallback(apiKey, prompt) {
   const genAI = new GoogleGenerativeAI(apiKey);
   let lastError = null;
+
   for (const modelName of MODEL_CANDIDATES) {
     try {
+      console.log(`Trying Gemini model: ${modelName}`);
       const model = genAI.getGenerativeModel({
         model: modelName,
         generationConfig: { responseMimeType: "application/json", temperature: 0.25 }
       });
       const result = await model.generateContent(prompt);
+      console.log(`Success with model: ${modelName}`);
       return { text: result.response.text(), modelUsed: modelName };
     } catch (err) {
-      console.warn(`Model ${modelName} failed: ${err.message}`);
+      const msg = err.message || "";
+      console.warn(`Model ${modelName} failed: ${msg}`);
       lastError = err;
-      if (!err.message.includes("404") && !err.message.includes("not found")) throw err;
+
+      // Skip to next model on missing model, overload, rate limit, or server error
+      const retryable =
+        msg.includes("404") ||
+        msg.includes("not found") ||
+        msg.includes("503") ||
+        msg.includes("high demand") ||
+        msg.includes("overloaded") ||
+        msg.includes("429") ||
+        msg.includes("Service Unavailable");
+
+      if (!retryable) throw err; // real error (e.g. 400 bad key) — stop immediately
+      // Otherwise loop continues to next model
     }
   }
-  throw lastError || new Error("No Gemini model available");
+  throw lastError || new Error("All Gemini models are busy or unavailable. Please try again shortly.");
 }
 
 app.post("/api/chat", async (req, res) => {
