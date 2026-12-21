@@ -27,18 +27,23 @@ const MODEL_CANDIDATES = [
 
 // AES-256-GCM decrypt helper (format: ivHex:tagHex:cipherHex)
 function decryptPayload(payloadStr, keyStr) {
-  const [ivHex, tagHex, dataHex] = payloadStr.split(":");
-  if (!ivHex || !tagHex || !dataHex) throw new Error("Invalid encrypted payload");
+  const [ivHex, combinedHex] = payloadStr.split(":");
+  if (!ivHex || !combinedHex) throw new Error("Invalid encrypted payload");
+
   const key = crypto.createHash("sha256").update(keyStr).digest();
   const iv = Buffer.from(ivHex, "hex");
-  const tag = Buffer.from(tagHex, "hex");
+  const combined = Buffer.from(combinedHex, "hex");
+
+  // Split: last 16 bytes are the authentication tag
+  const tag = combined.subarray(combined.length - 16);
+  const ciphertext = combined.subarray(0, combined.length - 16);
+
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAuthTag(tag);
-  let out = decipher.update(Buffer.from(dataHex, "hex"));
+  let out = decipher.update(ciphertext);
   out = Buffer.concat([out, decipher.final()]);
   return JSON.parse(out.toString("utf8"));
 }
-
 // AES-256-GCM encrypt helper
 function encryptPayload(obj, keyStr) {
   const key = crypto.createHash("sha256").update(keyStr).digest();
