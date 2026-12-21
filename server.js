@@ -26,15 +26,20 @@ const MODEL_CANDIDATES = [
 ];
 
 // AES-256-GCM decrypt helper (format: ivHex:tagHex:cipherHex)
+// Match browser PBKDF2: 100,000 iterations, SHA-256, salt "naijalaw-salt-v1"
+function deriveKey(keyStr) {
+  return crypto.pbkdf2Sync(keyStr, "naijalaw-salt-v1", 100000, 32, "sha256");
+}
+
+// Format: ivHex:combinedHex  (combined = ciphertext || 16-byte tag)
 function decryptPayload(payloadStr, keyStr) {
   const [ivHex, combinedHex] = payloadStr.split(":");
   if (!ivHex || !combinedHex) throw new Error("Invalid encrypted payload");
 
-  const key = crypto.createHash("sha256").update(keyStr).digest();
+  const key = deriveKey(keyStr);
   const iv = Buffer.from(ivHex, "hex");
   const combined = Buffer.from(combinedHex, "hex");
 
-  // Split: last 16 bytes are the authentication tag
   const tag = combined.subarray(combined.length - 16);
   const ciphertext = combined.subarray(0, combined.length - 16);
 
@@ -44,14 +49,16 @@ function decryptPayload(payloadStr, keyStr) {
   out = Buffer.concat([out, decipher.final()]);
   return JSON.parse(out.toString("utf8"));
 }
-// AES-256-GCM encrypt helper
+
 function encryptPayload(obj, keyStr) {
-  const key = crypto.createHash("sha256").update(keyStr).digest();
+  const key = deriveKey(keyStr);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-  const enc = Buffer.concat([cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]);
+  const enc = Buffer.concat([
+    cipher.update(JSON.stringify(obj), "utf8"),
+    cipher.final()
+  ]);
   const tag = cipher.getAuthTag();
-  // Combine ciphertext and tag to match Web Crypto output format
   const combined = Buffer.concat([enc, tag]);
   return `${iv.toString("hex")}:${combined.toString("hex")}`;
 }
