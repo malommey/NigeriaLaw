@@ -49,10 +49,11 @@ function encryptPayload(obj, keyStr) {
   const key = crypto.createHash("sha256").update(keyStr).digest();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-  let enc = cipher.update(JSON.stringify(obj), "utf8");
-  enc = Buffer.concat([enc, cipher.final()]);
+  const enc = Buffer.concat([cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${iv.toString("hex")}:${tag.toString("hex")}:${enc.toString("hex")}`;
+  // Combine ciphertext and tag to match Web Crypto output format
+  const combined = Buffer.concat([enc, tag]);
+  return `${iv.toString("hex")}:${combined.toString("hex")}`;
 }
 
 async function generateWithFallback(apiKey, prompt) {
