@@ -1,4 +1,4 @@
-// server.js — NaijaLaw Encrypted Interactive Legal Chat
+// server.js — NaijaLaw Encrypted Interactive Legal Chat (PBKDF2 + AES-256-GCM)
 import express from "express";
 import cors from "cors";
 import crypto from "crypto";
@@ -13,7 +13,7 @@ app.get("/", (req, res) => {
     status: "ok",
     service: "naijalaw-backend",
     hasGeminiKey: !!process.env.GEMINI_API_KEY,
-    mode: "encrypted-chat-v1"
+    mode: "encrypted-chat-v2-pbkdf2"
   });
 });
 
@@ -25,18 +25,17 @@ const MODEL_CANDIDATES = [
   "gemini-1.5-flash-002"
 ];
 
-// AES-256-GCM decrypt helper (format: ivHex:tagHex:cipherHex)
-// Match browser PBKDF2: 100,000 iterations, SHA-256, salt "naijalaw-salt-v1"
-function deriveKey(keyStr) {
-  return crypto.pbkdf2Sync(keyStr, "naijalaw-salt-v1", 100000, 32, "sha256");
+// ── Must match browser PBKDF2 exactly ─────────────────────────
+function deriveKey(passphrase) {
+  return crypto.pbkdf2Sync(passphrase, "naijalaw-salt-v1", 100000, 32, "sha256");
 }
 
-// Format: ivHex:combinedHex  (combined = ciphertext || 16-byte tag)
-function decryptPayload(payloadStr, keyStr) {
+// Format: ivHex:combinedHex  (combined = ciphertext || 16-byte GCM tag)
+function decryptPayload(payloadStr, passphrase) {
   const [ivHex, combinedHex] = payloadStr.split(":");
   if (!ivHex || !combinedHex) throw new Error("Invalid encrypted payload");
 
-  const key = deriveKey(keyStr);
+  const key = deriveKey(passphrase);
   const iv = Buffer.from(ivHex, "hex");
   const combined = Buffer.from(combinedHex, "hex");
 
@@ -50,8 +49,8 @@ function decryptPayload(payloadStr, keyStr) {
   return JSON.parse(out.toString("utf8"));
 }
 
-function encryptPayload(obj, keyStr) {
-  const key = deriveKey(keyStr);
+function encryptPayload(obj, passphrase) {
+  const key = deriveKey(passphrase);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const enc = Buffer.concat([
@@ -93,7 +92,6 @@ app.post("/api/chat", async (req, res) => {
       return res.status(500).json({ error: "GEMINI_API_KEY missing on Render" });
     }
 
-    // Decrypt incoming conversation state
     const state = decryptPayload(encryptedPayload, passphrase);
     const { complaint, stateName, evidence = [], history = [], userMessage } = state;
 
@@ -161,7 +159,6 @@ Return ONLY valid JSON:
       return res.status(500).json({ error: "AI returned invalid JSON: " + cleaned.substring(0, 200) });
     }
 
-    // Encrypt response back to the client
     const encryptedResponse = encryptPayload({ ...analysis, _modelUsed: modelUsed }, passphrase);
     res.json({ encryptedResponse });
   } catch (err) {
