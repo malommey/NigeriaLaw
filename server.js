@@ -1,29 +1,22 @@
-// server.js — NaijaLaw Encrypted Interactive Legal Chat (Groq)
+// server.js — NaijaLaw Encrypted Interactive Legal Chat (Groq gpt-oss-120b)
 import express from "express";
 import cors from "cors";
 import crypto from "crypto";
-import OpenAI from "openai";
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
 
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
+
 app.get("/", (req, res) => {
   res.json({
     status: "ok",
     service: "naijalaw-backend",
-    hasGroqKey: !!process.env.GROQ_API_KEY,
-    mode: "encrypted-chat-groq-v1"
+    hasGroqKey: !!GROQ_API_KEY,
+    mode: "encrypted-chat-groq-gpt-oss-120b"
   });
 });
-
-// Current Groq models — ordered fastest/most capable free-tier first
-const MODEL_CANDIDATES = [
-  "llama-3.3-70b-versatile",   // best reasoning on free tier
-  "llama-3.1-8b-instant",      // ultra fast fallback
-  "mixtral-8x7b-32768",        // large context fallback
-  "gemma2-9b-it"               // lightweight fallback
-];
 
 // ── Key derivation (must match browser PBKDF2 exactly) ─────────
 function deriveKey(passphrase) {
@@ -62,55 +55,31 @@ function encryptPayload(obj, passphrase) {
   return `${iv.toString("hex")}:${combined.toString("hex")}`;
 }
 
-// ── Groq call with model fallback ──────────────────────────────
-async function generateWithFallback(apiKey, prompt) {
-  const groq = new OpenAI({
-    apiKey,
-    baseURL: "https://api.groq.com/openai/v1"
+// ── Fast Groq call (same model as your school tutor) ───────────
+async function callGroq(prompt) {
+  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${GROQ_API_KEY}`
+    },
+    body: JSON.stringify({
+      model: "openai/gpt-oss-120b",
+      messages: [
+        {
+          role: "system",
+          content: "You are a senior Nigerian barrister. Respond ONLY with valid JSON, no markdown, no backticks."
+        },
+        { role: "user", content: prompt }
+      ],
+      temperature: 0.25,
+      response_format: { type: "json_object" }
+    })
   });
 
-  let lastError = null;
-
-  for (const modelName of MODEL_CANDIDATES) {
-    try {
-      console.log(`Trying Groq model: ${modelName}`);
-      const response = await groq.chat.completions.create({
-        model: modelName,
-        messages: [
-          {
-            role: "system",
-            content: "You are a Nigerian legal analyst. Always respond with valid JSON only, no markdown."
-          },
-          { role: "user", content: prompt }
-        ],
-        temperature: 0.25,
-        max_tokens: 1800,
-        response_format: { type: "json_object" }
-      });
-
-      const text = response.choices?.[0]?.message?.content || "";
-      if (!text) throw new Error("Empty response from Groq");
-      console.log(`Success with Groq model: ${modelName}`);
-      return { text, modelUsed: modelName };
-    } catch (err) {
-      const msg = err.message || "";
-      console.warn(`Groq model ${modelName} failed: ${msg}`);
-      lastError = err;
-
-      const retryable =
-        msg.includes("404") ||
-        msg.includes("not found") ||
-        msg.includes("503") ||
-        msg.includes("429") ||
-        msg.includes("rate limit") ||
-        msg.includes("overloaded") ||
-        msg.includes("decommissioned") ||
-        msg.includes("Service Unavailable");
-
-      if (!retryable) throw err;
-    }
-  }
-  throw lastError || new Error("All Groq models busy or unavailable. Try again shortly.");
+  const data = await response.json();
+  if (data.error) throw new Error(data.error.message);
+  return data.choices[0].message.content;
 }
 
 app.post("/api/chat", async (req, res) => {
@@ -119,7 +88,7 @@ app.post("/api/chat", async (req, res) => {
     if (!encryptedPayload || !passphrase) {
       return res.status(400).json({ error: "encryptedPayload and passphrase required" });
     }
-    if (!process.env.GROQ_API_KEY) {
+    if (!GROQ_API_KEY) {
       return res.status(500).json({ error: "GROQ_API_KEY missing on Render" });
     }
 
@@ -181,16 +150,17 @@ Return ONLY valid JSON:
 }
 `;
 
-    const { text, modelUsed } = await generateWithFallback(process.env.GROQ_API_KEY, prompt);
-    let cleaned = text.trim().replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    let text = await callGroq(prompt);
+    text = text.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+
     let analysis;
     try {
-      analysis = JSON.parse(cleaned);
+      analysis = JSON.parse(text);
     } catch {
-      return res.status(500).json({ error: "AI returned invalid JSON: " + cleaned.substring(0, 200) });
+      return res.status(500).json({ error: "AI returned invalid JSON: " + text.substring(0, 200) });
     }
 
-    const encryptedResponse = encryptPayload({ ...analysis, _modelUsed: modelUsed }, passphrase);
+    const encryptedResponse = encryptPayload(analysis, passphrase);
     res.json({ encryptedResponse });
   } catch (err) {
     console.error("Chat error:", err);
@@ -200,5 +170,5 @@ Return ONLY valid JSON:
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Backend running on port ${PORT}`);
+  console.log(`Backend running on port ${PORT} — Groq gpt-oss-120b`);
 });
