@@ -13,17 +13,16 @@ app.get("/", (req, res) => {
     status: "ok",
     service: "naijalaw-backend",
     hasGeminiKey: !!process.env.GEMINI_API_KEY,
-    mode: "encrypted-chat-v3-final"
+    mode: "encrypted-chat-v4-clean"
   });
 });
 
-// Ordered to try the most reliable free-tier models first
+// REAL Gemini model names (no invented 3.x models)
 const MODEL_CANDIDATES = [
-  "gemini-3.1-flash-lite",     // current stable free-tier model[citation:10]
-  "gemini-3.5-flash-lite",     // current free-tier model[citation:10]
-  "gemini-3.8-flash",          // current free-tier model[citation:10]
-  "gemini-2.5-flash-lite",     // still available on free tier[citation:6]
-  "gemini-flash-latest"        // alias that auto-routes to latest release[citation:3]
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-flash-latest"
 ];
 
 // ── Key derivation (must match browser PBKDF2 exactly) ─────────
@@ -63,7 +62,7 @@ function encryptPayload(obj, passphrase) {
   return `${iv.toString("hex")}:${combined.toString("hex")}`;
 }
 
-// ── Single fixed generateWithFallback (no duplicate) ───────────
+// ── Single generateWithFallback ────────────────────────────────
 async function generateWithFallback(apiKey, prompt) {
   const genAI = new GoogleGenerativeAI(apiKey);
   let lastError = null;
@@ -83,7 +82,6 @@ async function generateWithFallback(apiKey, prompt) {
       console.warn(`Model ${modelName} failed: ${msg}`);
       lastError = err;
 
-      // Skip to next model on missing model, overload, rate limit, or server error
       const retryable =
         msg.includes("404") ||
         msg.includes("not found") ||
@@ -93,8 +91,7 @@ async function generateWithFallback(apiKey, prompt) {
         msg.includes("429") ||
         msg.includes("Service Unavailable");
 
-      if (!retryable) throw err; // real error (e.g. 400 bad key) — stop immediately
-      // Otherwise loop continues to next model
+      if (!retryable) throw err;
     }
   }
   throw lastError || new Error("All Gemini models are busy or unavailable. Please try again shortly.");
@@ -175,40 +172,16 @@ Return ONLY valid JSON:
       analysis = JSON.parse(cleaned);
     } catch {
       return res.status(500).json({ error: "AI returned invalid JSON: " + cleaned.substring(0, 200) });
-async function generateWithFallback(apiKey, prompt) {
-  const genAI = new GoogleGenerativeAI(apiKey);
-  let lastError = null;
-
-  for (const modelName of MODEL_CANDIDATES) {
-    try {
-      console.log(`Trying Gemini model: ${modelName}`);
-      const model = genAI.getGenerativeModel({
-        model: modelName,
-        generationConfig: { responseMimeType: "application/json", temperature: 0.25 }
-      });
-      const result = await model.generateContent(prompt);
-      console.log(`Success with model: ${modelName}`);
-      return { text: result.response.text(), modelUsed: modelName };
-    } catch (err) {
-      const msg = err.message || "";
-      console.warn(`Model ${modelName} failed: ${msg}`);
-      lastError = err;
-
-      const retryable =
-        msg.includes("404") ||
-        msg.includes("not found") ||
-        msg.includes("503") ||
-        msg.includes("high demand") ||
-        msg.includes("overloaded") ||
-        msg.includes("429") ||
-        msg.includes("Service Unavailable");
-
-      if (!retryable) throw err; // real error (e.g. 401 bad key) — stop
-      // Otherwise continue to next model
     }
+
+    const encryptedResponse = encryptPayload({ ...analysis, _modelUsed: modelUsed }, passphrase);
+    res.json({ encryptedResponse });
+  } catch (err) {
+    console.error("Chat error:", err);
+    res.status(500).json({ error: "Chat error: " + (err.message || "unknown") });
   }
-  throw lastError || new Error("All Gemini models are busy or unavailable. Please try again shortly.");
-}
+});
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Backend running on port ${PORT}`);
