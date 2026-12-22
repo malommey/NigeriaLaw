@@ -19,11 +19,11 @@ app.get("/", (req, res) => {
 
 // Ordered to try the most reliable free-tier models first
 const MODEL_CANDIDATES = [
-  "gemini-2.0-flash",
-  "gemini-2.0-flash-lite",
-  "gemini-2.5-flash",
-  "gemini-flash-latest",
-  "gemini-1.5-flash"
+  "gemini-3.1-flash-lite",     // current stable free-tier model[citation:10]
+  "gemini-3.5-flash-lite",     // current free-tier model[citation:10]
+  "gemini-3.8-flash",          // current free-tier model[citation:10]
+  "gemini-2.5-flash-lite",     // still available on free tier[citation:6]
+  "gemini-flash-latest"        // alias that auto-routes to latest release[citation:3]
 ];
 
 // ── Key derivation (must match browser PBKDF2 exactly) ─────────
