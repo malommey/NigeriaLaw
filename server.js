@@ -175,16 +175,40 @@ Return ONLY valid JSON:
       analysis = JSON.parse(cleaned);
     } catch {
       return res.status(500).json({ error: "AI returned invalid JSON: " + cleaned.substring(0, 200) });
+async function generateWithFallback(apiKey, prompt) {
+  const genAI = new GoogleGenerativeAI(apiKey);
+  let lastError = null;
+
+  for (const modelName of MODEL_CANDIDATES) {
+    try {
+      console.log(`Trying Gemini model: ${modelName}`);
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        generationConfig: { responseMimeType: "application/json", temperature: 0.25 }
+      });
+      const result = await model.generateContent(prompt);
+      console.log(`Success with model: ${modelName}`);
+      return { text: result.response.text(), modelUsed: modelName };
+    } catch (err) {
+      const msg = err.message || "";
+      console.warn(`Model ${modelName} failed: ${msg}`);
+      lastError = err;
+
+      const retryable =
+        msg.includes("404") ||
+        msg.includes("not found") ||
+        msg.includes("503") ||
+        msg.includes("high demand") ||
+        msg.includes("overloaded") ||
+        msg.includes("429") ||
+        msg.includes("Service Unavailable");
+
+      if (!retryable) throw err; // real error (e.g. 401 bad key) — stop
+      // Otherwise continue to next model
     }
-
-    const encryptedResponse = encryptPayload({ ...analysis, _modelUsed: modelUsed }, passphrase);
-    res.json({ encryptedResponse });
-  } catch (err) {
-    console.error("Chat error:", err);
-    res.status(500).json({ error: "Chat error: " + (err.message || "unknown") });
   }
-});
-
+  throw lastError || new Error("All Gemini models are busy or unavailable. Please try again shortly.");
+}
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Backend running on port ${PORT}`);
