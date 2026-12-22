@@ -1,8 +1,8 @@
-// server.js — NaijaLaw Encrypted Interactive Legal Chat
+// server.js — NaijaLaw Encrypted Interactive Legal Chat (Groq)
 import express from "express";
 import cors from "cors";
 import crypto from "crypto";
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import OpenAI from "openai";
 
 const app = express();
 app.use(cors());
@@ -12,17 +12,17 @@ app.get("/", (req, res) => {
   res.json({
     status: "ok",
     service: "naijalaw-backend",
-    hasGeminiKey: !!process.env.GEMINI_API_KEY,
-    mode: "encrypted-chat-v4-clean"
+    hasGroqKey: !!process.env.GROQ_API_KEY,
+    mode: "encrypted-chat-groq-v1"
   });
 });
 
-// REAL Gemini model names (no invented 3.x models)
+// Current Groq models — ordered fastest/most capable free-tier first
 const MODEL_CANDIDATES = [
-  "gemini-2.0-flash",
-  "gemini-2.0-flash-lite",
-  "gemini-2.5-flash",
-  "gemini-flash-latest"
+  "llama-3.3-70b-versatile",   // best reasoning on free tier
+  "llama-3.1-8b-instant",      // ultra fast fallback
+  "mixtral-8x7b-32768",        // large context fallback
+  "gemma2-9b-it"               // lightweight fallback
 ];
 
 // ── Key derivation (must match browser PBKDF2 exactly) ─────────
@@ -62,39 +62,55 @@ function encryptPayload(obj, passphrase) {
   return `${iv.toString("hex")}:${combined.toString("hex")}`;
 }
 
-// ── Single generateWithFallback ────────────────────────────────
+// ── Groq call with model fallback ──────────────────────────────
 async function generateWithFallback(apiKey, prompt) {
-  const genAI = new GoogleGenerativeAI(apiKey);
+  const groq = new OpenAI({
+    apiKey,
+    baseURL: "https://api.groq.com/openai/v1"
+  });
+
   let lastError = null;
 
   for (const modelName of MODEL_CANDIDATES) {
     try {
-      console.log(`Trying Gemini model: ${modelName}`);
-      const model = genAI.getGenerativeModel({
+      console.log(`Trying Groq model: ${modelName}`);
+      const response = await groq.chat.completions.create({
         model: modelName,
-        generationConfig: { responseMimeType: "application/json", temperature: 0.25 }
+        messages: [
+          {
+            role: "system",
+            content: "You are a Nigerian legal analyst. Always respond with valid JSON only, no markdown."
+          },
+          { role: "user", content: prompt }
+        ],
+        temperature: 0.25,
+        max_tokens: 1800,
+        response_format: { type: "json_object" }
       });
-      const result = await model.generateContent(prompt);
-      console.log(`Success with model: ${modelName}`);
-      return { text: result.response.text(), modelUsed: modelName };
+
+      const text = response.choices?.[0]?.message?.content || "";
+      if (!text) throw new Error("Empty response from Groq");
+      console.log(`Success with Groq model: ${modelName}`);
+      return { text, modelUsed: modelName };
     } catch (err) {
       const msg = err.message || "";
-      console.warn(`Model ${modelName} failed: ${msg}`);
+      console.warn(`Groq model ${modelName} failed: ${msg}`);
       lastError = err;
 
       const retryable =
         msg.includes("404") ||
         msg.includes("not found") ||
         msg.includes("503") ||
-        msg.includes("high demand") ||
-        msg.includes("overloaded") ||
         msg.includes("429") ||
+        msg.includes("rate limit") ||
+        msg.includes("overloaded") ||
+        msg.includes("decommissioned") ||
         msg.includes("Service Unavailable");
 
       if (!retryable) throw err;
     }
   }
-  throw lastError || new Error("All Gemini models are busy or unavailable. Please try again shortly.");
+  throw lastError || new Error("All Groq models busy or unavailable. Try again shortly.");
 }
 
 app.post("/api/chat", async (req, res) => {
@@ -103,8 +119,8 @@ app.post("/api/chat", async (req, res) => {
     if (!encryptedPayload || !passphrase) {
       return res.status(400).json({ error: "encryptedPayload and passphrase required" });
     }
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY missing on Render" });
+    if (!process.env.GROQ_API_KEY) {
+      return res.status(500).json({ error: "GROQ_API_KEY missing on Render" });
     }
 
     const state = decryptPayload(encryptedPayload, passphrase);
@@ -165,7 +181,7 @@ Return ONLY valid JSON:
 }
 `;
 
-    const { text, modelUsed } = await generateWithFallback(process.env.GEMINI_API_KEY, prompt);
+    const { text, modelUsed } = await generateWithFallback(process.env.GROQ_API_KEY, prompt);
     let cleaned = text.trim().replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
     let analysis;
     try {
